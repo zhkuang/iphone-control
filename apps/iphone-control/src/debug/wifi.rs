@@ -81,7 +81,7 @@ pub(super) async fn run(
             !ictl_device::ddi::legacy(info.major_version()),
             "iOS 17–18 mount the DDI through lockdown; use debug ddi"
         );
-        if let Some(version) = tunnel.ddi_mounted().await? {
+        if let Some(version) = super::mounted_ddi(&device, &mut tunnel, false).await? {
             println!("DDI already mounted ({version}); no transfer measured");
         } else {
             let started = Instant::now();

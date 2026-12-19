@@ -16,6 +16,7 @@
 
 ### 修复
 
+- iOS 27 上原生控制现在会复用 Xcode 已挂载的开发者镜像，解决准备手机时反复出现的「File exists」错误。
 - iOS 26：不认 cryptex 开发者镜像的手机上 WDA 一直起不来（iPhone 13，iOS 26.2：`HTTP/2 connection closed by peer`）。iOS 26 现在和 iOS 17–18 一样挂经典个性化镜像，挂不上才装 cryptex 镜像；已经挂着任一种镜像就直接用（#406）。
 
 ## [0.5.1] - 2026-12-12

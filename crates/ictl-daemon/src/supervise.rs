@@ -649,7 +649,11 @@ struct PhoneDdi<'a> {
 
 impl DdiSteps for PhoneDdi<'_> {
     async fn classic_mounted(&mut self) -> Result<bool, DeviceError> {
-        self.device.legacy_ddi_mounted().await
+        if self.plan.legacy {
+            self.device.legacy_ddi_mounted().await
+        } else {
+            self.device.personalized_ddi_mounted().await
+        }
     }
 
     async fn cryptex_mounted(&mut self) -> Result<bool, DeviceError> {
@@ -688,7 +692,14 @@ async fn ensure_ddi(device: &Device, t: &mut Tunnel, plan: &DdiPlan) -> Result<O
     run_ensure_ddi(&mut PhoneDdi { device, t, plan }, plan.legacy, plan.fallback).await
 }
 
-/// [`ensure_ddi`]'s order. iOS 27 and later: the cryptex image, cryptexd alone. iOS 17–18: the classic image,
+/// For phones where we install only Cryptex, Xcode may already own /System/Developer.
+/// Use the same check at startup and in the periodic native liveness probe. Propagate
+/// lookup failures: an indeterminate state must not trigger a mount or cache eviction.
+async fn cryptex_or_personalized(s: &mut impl DdiSteps) -> Result<bool, DeviceError> {
+    Ok(s.cryptex_mounted().await? || s.classic_mounted().await?)
+}
+
+/// [`ensure_ddi`]'s order. iOS 27 and later: reuse either image, install only Cryptex. iOS 17–18: the classic image,
 /// cryptexd isn't asked. iOS 26: either image found installed is kept (one installed by an earlier version of this
 /// program is the cryptex one, until the phone restarts); else the classic image, and the cryptex one if that fails
 /// for another reason than a locked or gone phone
@@ -698,10 +709,18 @@ async fn run_ensure_ddi(
     fallback: bool,
 ) -> Result<Option<String>, (DeviceError, bool)> {
     if !legacy {
-        if s.cryptex_mounted().await.map_err(|e| (e, false))? {
+        if cryptex_or_personalized(s).await.map_err(|e| (e, false))? {
             return Ok(None);
         }
-        return install_cryptex(s).await.map(Some);
+        let result = install_cryptex(s).await;
+        // Another tool can finish mounting while the files or TSS ticket are in flight.
+        // Ignore a conflicting install only on positive confirmation, never on an error string.
+        if let Err((DeviceError::Idevice(_), true)) = &result
+            && matches!(cryptex_or_personalized(s).await, Ok(true))
+        {
+            return Ok(None);
+        }
+        return result.map(Some);
     }
     if s.classic_mounted().await.map_err(|e| (e, false))? {
         return Ok(None);
@@ -765,6 +784,8 @@ mod ddi_tests {
     #[derive(Default)]
     struct Fake {
         classic_mounted: bool,
+        classic_query_error: Option<DeviceError>,
+        xcode_mount_during_install: bool,
         cryptex_mounted: Option<DeviceError>,
         cryptex_installed: bool,
         classic_files: Option<DeviceError>,
@@ -776,7 +797,7 @@ mod ddi_tests {
     impl DdiSteps for Fake {
         async fn classic_mounted(&mut self) -> Result<bool, DeviceError> {
             self.steps.push("classic?");
-            Ok(self.classic_mounted)
+            self.classic_query_error.take().map_or(Ok(self.classic_mounted), Err)
         }
         async fn cryptex_mounted(&mut self) -> Result<bool, DeviceError> {
             self.steps.push("cryptex?");
@@ -795,6 +816,7 @@ mod ddi_tests {
         }
         async fn mount_cryptex(&mut self, _: &std::path::Path) -> Result<String, DeviceError> {
             self.steps.push("mount cryptex");
+            self.classic_mounted |= self.xcode_mount_during_install;
             self.cryptex_mount.take().map_or(Ok("27.0".into()), Err)
         }
     }
@@ -857,6 +879,54 @@ mod ddi_tests {
     }
 
     #[tokio::test]
+    async fn ios_27_reuses_a_personalized_ddi_when_cryptex_is_empty() {
+        // iOS 27.2.1 with Xcode: /System/Developer is already occupied, but cryptexd lists no DDI.
+        let mut f = Fake { classic_mounted: true, ..Fake::default() };
+        assert_eq!(run(&mut f, 27).await.unwrap(), None);
+        assert_eq!(f.steps, ["cryptex?", "classic?"]);
+        // Same answers on the next health check. No files, mount or cache retry.
+        f.steps.clear();
+        assert!(cryptex_or_personalized(&mut f).await.unwrap());
+        assert_eq!(f.steps, ["cryptex?", "classic?"]);
+    }
+
+    #[tokio::test]
+    async fn ios_27_mounts_only_after_both_queries_confirm_absence() {
+        let mut f = Fake::default();
+        assert_eq!(run(&mut f, 27).await.unwrap().as_deref(), Some("27.0"));
+        assert_eq!(f.steps, ["cryptex?", "classic?", "cryptex files", "mount cryptex"]);
+        let mut f = Fake { cryptex_mounted: Some(refused()), ..Fake::default() };
+        assert!(matches!(run(&mut f, 27).await, Err((_, false))));
+        assert_eq!(f.steps, ["cryptex?"]);
+        for e in [DeviceError::PasswordProtected, DeviceError::NotConnected, refused()] {
+            let mut f = Fake { classic_query_error: Some(e), ..Fake::default() };
+            assert!(matches!(run(&mut f, 27).await, Err((_, false))));
+            assert_eq!(f.steps, ["cryptex?", "classic?"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn ios_27_rechecks_a_racing_mount_without_masking_other_failures() {
+        for mounted in [false, true] {
+            let mut f = Fake {
+                xcode_mount_during_install: mounted,
+                cryptex_mount: Some(DeviceError::Idevice("File exists".into())),
+                ..Fake::default()
+            };
+            let result = run(&mut f, 27).await;
+            if mounted {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert!(matches!(result, Err((DeviceError::Idevice(_), true))));
+            }
+            assert_eq!(f.steps, ["cryptex?", "classic?", "cryptex files", "mount cryptex", "cryptex?", "classic?"]);
+        }
+        let mut f = Fake { cryptex_mount: Some(DeviceError::PasswordProtected), ..Fake::default() };
+        assert!(matches!(run(&mut f, 27).await, Err((DeviceError::PasswordProtected, true))));
+        assert_eq!(f.steps.last(), Some(&"mount cryptex"));
+    }
+
+    #[tokio::test]
     async fn ios_17_to_18_and_27_take_one_image_only() {
         let mut f = Fake { classic_mount: Some(refused()), ..Fake::default() };
         assert!(matches!(run(&mut f, 18).await, Err((_, true))));
@@ -864,9 +934,14 @@ mod ddi_tests {
         for major in [27, 0] {
             let mut f = Fake { cryptex_mount: Some(refused()), ..Fake::default() };
             assert!(matches!(run(&mut f, major).await, Err((_, true))));
-            assert_eq!(f.steps, ["cryptex?", "cryptex files", "mount cryptex"], "iOS {major}");
+            assert_eq!(
+                f.steps,
+                ["cryptex?", "classic?", "cryptex files", "mount cryptex", "cryptex?", "classic?"],
+                "iOS {major}"
+            );
             let mut f = Fake { cryptex_installed: true, ..Fake::default() };
             assert_eq!(run(&mut f, major).await.unwrap(), None);
+            assert_eq!(f.steps, ["cryptex?"]);
         }
     }
 }

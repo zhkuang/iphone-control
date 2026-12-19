@@ -123,17 +123,29 @@ fn check(step: &str, t0: Instant, ok: bool, detail: String) -> anyhow::Result<()
     }
 }
 
+/// Keep the diagnostics from installing a second DDI on an iOS 27 device prepared by Xcode.
+async fn mounted_ddi(
+    device: &Device,
+    tunnel: &mut ictl_device::Tunnel,
+    legacy: bool,
+) -> ictl_device::Result<Option<String>> {
+    let personalized = if legacy {
+        device.legacy_ddi_mounted().await?
+    } else if let Some(version) = tunnel.ddi_mounted().await? {
+        return Ok(Some(version));
+    } else {
+        device.personalized_ddi_mounted().await?
+    };
+    Ok(personalized.then(|| "personalized".to_owned()))
+}
+
 async fn e2e(device: &Device, legacy_ddi: bool, bundle_id: &str, out: &std::path::Path) -> anyhow::Result<()> {
     let t = Instant::now();
     let mut tunnel = device.open_tunnel().await?;
     check(ictl_l10n::tr!("建隧道", "open tunnel"), t, true, String::new())?;
 
     let t = Instant::now();
-    let ddi = if legacy_ddi {
-        device.legacy_ddi_mounted().await?.then(|| "personalized".to_owned())
-    } else {
-        tunnel.ddi_mounted().await?
-    };
+    let ddi = mounted_ddi(device, &mut tunnel, legacy_ddi).await?;
     check(
         ictl_l10n::tr!("开发者镜像", "developer disk image"),
         t,
@@ -274,11 +286,7 @@ pub async fn run(data_dir: &Path, udid: Option<&str>, args: DebugArgs) -> anyhow
             let legacy = ictl_device::ddi::legacy(info.major_version());
             let files = ictl_device::ddi::files_for(legacy);
             let mut t = device.open_tunnel().await?;
-            let mounted = if legacy {
-                device.legacy_ddi_mounted().await?.then(|| "personalized".to_owned())
-            } else {
-                t.ddi_mounted().await?
-            };
+            let mounted = mounted_ddi(&device, &mut t, legacy).await?;
             match mounted {
                 Some(v) => println!(
                     "{}",

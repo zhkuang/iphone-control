@@ -222,13 +222,13 @@ impl Daemon {
             if !t.ax_supported() {
                 return Ok(false);
             }
-            // either image on iOS 26 ([`super::DdiPlan::fallback`])
+            // iOS 26 probes the classic image first. On iOS 27+ keep Xcode's DDI too.
             let mounted = match plan.legacy {
                 true => match device.legacy_ddi_mounted().await {
                     Ok(false) if plan.fallback => t.ddi_mounted().await.map(|v| v.is_some()),
                     r => r,
                 },
-                false => t.ddi_mounted().await.map(|v| v.is_some()),
+                false => super::cryptex_or_personalized(&mut super::PhoneDdi { device, t, plan: &plan }).await,
             };
             mounted.map_err(|e| e.to_string())
         })

@@ -16,6 +16,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
+- On iOS 27, native control now reuses a developer disk image already mounted by Xcode. This fixes repeated “File exists” errors during device preparation.
 - iOS 26: WDA never started on phones that refuse the cryptex developer disk image (iPhone 13, iOS 26.2: `HTTP/2 connection closed by peer`). iOS 26 now mounts the classic personalized image, as iOS 17–18 do, and installs the cryptex image only when that fails; an image already mounted, of either kind, is kept (#406).
 
 ## [0.5.1] - 2026-12-12

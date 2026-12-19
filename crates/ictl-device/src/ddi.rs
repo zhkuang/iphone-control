@@ -36,6 +36,16 @@ pub fn cryptex_fallback(major: u32) -> bool {
     major == 26
 }
 
+/// Xcode can mount a personalized DDI even on iOS 27. Only accept a live developer
+/// mount. Other personalized volumes and stale entries do not provide the services.
+pub(crate) fn is_developer_mount(entry: &plist::Value) -> bool {
+    let Some(row) = entry.as_dictionary() else { return false };
+    row.get("DiskImageType").and_then(plist::Value::as_string) == Some("Personalized")
+        && row.get("MountPath").and_then(plist::Value::as_string) == Some("/System/Developer")
+        && row.get("IsMounted").and_then(plist::Value::as_boolean) == Some(true)
+        && row.get("PersonalizedImageType").is_none_or(|kind| kind.as_string() == Some("DeveloperDiskImage"))
+}
+
 /// The files of the image the phone takes (see [`legacy`])
 pub fn files_for(legacy: bool) -> &'static [&'static str] {
     if legacy { &PERSONALIZED_FILES } else { &FILES }
@@ -223,6 +233,30 @@ async fn save_body(mut resp: reqwest::Response, to: &Path, name: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_devices_recognizes_only_live_personalized_developer_mounts() {
+        let mut row = plist::Dictionary::new();
+        row.insert("DiskImageType".into(), "Personalized".into());
+        row.insert("MountPath".into(), "/System/Developer".into());
+        row.insert("IsMounted".into(), true.into());
+        assert!(is_developer_mount(&row.clone().into()));
+        row.insert("PersonalizedImageType".into(), "DeveloperDiskImage".into());
+        assert!(is_developer_mount(&row.clone().into()));
+        for (key, value) in [
+            ("IsMounted", plist::Value::Boolean(false)),
+            ("MountPath", "/System/Developer/other".into()),
+            ("DiskImageType", "Other".into()),
+            ("PersonalizedImageType", "Other".into()),
+        ] {
+            let mut other = row.clone();
+            other.insert(key.into(), value);
+            assert!(!is_developer_mount(&other.into()), "{key}");
+        }
+        row.remove("IsMounted");
+        assert!(!is_developer_mount(&row.into()));
+        assert!(!is_developer_mount(&"invalid".into()));
+    }
 
     #[test]
     fn cache_complete_needs_all_five_files() {

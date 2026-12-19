@@ -3,7 +3,7 @@
 //! - 发现：usbmuxd `get_devices` 与 `Listen` 热插拔事件流（[`watch_endpoints`]）；`doctor` 另用 sysfs（Linux）或 IORegistry（macOS）看 USB 上有没有 iPhone/iPad
 //! - 配对、设备信息、开发者模式：lockdown / amfi
 //! - 隧道：CoreDeviceProxy + jktcp 用户态 TCP 栈（免 root、不建网卡），RSD 握手（[`Tunnel`]）
-//! - 开发者镜像：`cryptexd::installed_ddi` / `install_ddi`（个性化 + TSS）；DDI 下载见 [`ddi`]
+//! - 开发者镜像：查询 cryptexd 和 mobile_image_mounter，个性化挂载与下载见 [`ddi`]
 //! - HID：universalhidservice（触摸）、indigo（按键、键盘）；**必须同时持有显示媒体流**（[`hid::HidSession`]）
 //! - 截图：CoreDevice screencaptureservice
 //! - 剪贴板：CoreDevice pasteboardservice，HID 粘贴非 ASCII 文字用（[`Tunnel::paste_text`]）
@@ -543,6 +543,16 @@ impl Device {
         .await
     }
 
+    /// iOS 27+: a DDI installed through MobileImageMounter is absent from cryptexd.
+    /// CopyDevices reports its mount point even when LookupImage has no signature.
+    pub async fn personalized_ddi_mounted(&self) -> Result<bool> {
+        limit(ictl_l10n::text!("查询开发者挂载点", "query the developer mount"), QUERY, async {
+            let mut mounter = ImageMounter::connect(&*self.provider).await?;
+            Ok(mounter.copy_devices().await?.iter().any(ddi::is_developer_mount))
+        })
+        .await
+    }
+
     /// iOS 17–26: mounts the classic personalized image from `dir` ([`ddi::PERSONALIZED_FILES`], checked by the
     /// caller) through lockdown's `mobile_image_mounter` (cryptexd stalls there)
     pub async fn mount_legacy_ddi(&self, dir: &std::path::Path) -> Result<()> {
@@ -1030,7 +1040,7 @@ impl Tunnel {
         self.handshake.services.contains_key(name)
     }
 
-    /// 已挂载的开发者镜像版本，未挂载返回 None
+    /// 仅查询 cryptexd 中的开发者镜像版本。Xcode 经典镜像另见 [`Device::personalized_ddi_mounted`]。
     pub async fn ddi_mounted(&mut self) -> Result<Option<String>> {
         limit(ictl_l10n::text!("查询开发者镜像", "query the developer disk image"), Duration::from_secs(20), async {
             Ok(installed_ddi(&mut self.adapter, &mut self.handshake).await?.map(|c| c.version))
